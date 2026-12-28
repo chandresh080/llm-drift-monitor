@@ -1,31 +1,57 @@
-# The free hosting tier pauses the service after 15 minutes without traffic,
-# and a paused service takes a minute or more to answer its first request.
-# This workflow pings the health endpoint every ten minutes so the demo
-# answers quickly for visitors. It consumes a few seconds of Actions time
-# per ping and nothing else.
-#
-# GitHub throttles scheduled workflows on low traffic repositories: with a
-# single cron entry actual runs arrived hours apart, long enough for the
-# service to pause mid cycle and drop the visitor's check. Several staggered
-# entries are the documented workaround; each is scheduled independently, so
-# dropped runs only thin the coverage instead of removing it.
+# Keep the free Render service warm without sending overly frequent requests.
+# GitHub scheduled workflows can be delayed on low-traffic repositories, so
+# two staggered schedules provide some resilience while keeping a 5-minute
+# nominal interval. Transient Render throttling is retried with backoff.
 name: Ping the demo
 
 on:
   schedule:
     - cron: "0,10,20,30,40,50 * * * *"
-    - cron: "3,13,23,33,43,53 * * * *"
-    - cron: "6,16,26,36,46,56 * * * *"
+    - cron: "5,15,25,35,45,55 * * * *"
   workflow_dispatch:
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Ping the liveness endpoint
+        shell: bash
         run: |
-          code=$(curl -s -o /tmp/health.json -w "%{http_code}" -m 90 \
-            https://llm-drift-monitor-api.onrender.com/health/live)
-          cat /tmp/health.json
-          echo
-          test "$code" = "200"
+          set -u
+
+          url="https://llm-drift-monitor-api.onrender.com/health/live"
+          max_attempts=4
+
+          for attempt in $(seq 1 "$max_attempts"); do
+            code=$(curl -sS -D /tmp/health-headers.txt \
+              -o /tmp/health.json -w "%{http_code}" --max-time 90 "$url") || code="000"
+
+            echo "Attempt $attempt/$max_attempts — HTTP $code"
+            cat /tmp/health.json 2>/dev/null || true
+            echo
+
+            if [ "$code" = "200" ]; then
+              echo "Liveness check passed."
+              exit 0
+            fi
+
+            if [ "$code" != "429" ] && [[ ! "$code" =~ ^5[0-9][0-9]$ ]] && [ "$code" != "000" ]; then
+              echo "::error::Liveness endpoint returned non-retryable HTTP $code."
+              exit 1
+            fi
+
+            if [ "$attempt" -lt "$max_attempts" ]; then
+              retry_after=$(awk 'BEGIN { IGNORECASE=1 } /^Retry-After:/ { gsub("\\r", "", $2); print $2; exit }' /tmp/health-headers.txt 2>/dev/null || true)
+              if [[ "$retry_after" =~ ^[0-9]+$ ]]; then
+                delay="$retry_after"
+              else
+                delay=$((15 * (2 ** (attempt - 1))))
+              fi
+              echo "Transient response; retrying in ${delay}s."
+              sleep "$delay"
+            fi
+          done
+
+          echo "::error::Liveness check failed after $max_attempts attempts."
+          exit 1
